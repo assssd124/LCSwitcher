@@ -72,3 +72,5 @@ chmod +x build.sh
 ## 开源许可
 
 本项目基于 [MIT License](LICENSE) 开源。
+
+> 自动全屏版：进入多任务应用自动进入无顶栏全屏。
