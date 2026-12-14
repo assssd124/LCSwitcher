@@ -39,6 +39,12 @@ static BOOL gScaleHooksInstalled = NO;
 static BOOL gIsApplyingWindowScale = NO;
 static BOOL gIsMultitaskHostMode = NO;
 static BOOL gMultitaskHooksInstalled = NO;
+// 自动全屏：每次进入多任务应用时自动收起顶栏进入完全全屏。
+// gAutoFullscreenPending 在进入多任务时置位、成功进入全屏后清除，
+// 因此同一次多任务会话内手动退出全屏不会被反复强制拉回；
+// 离开多任务后重新置位，下次进入时再次自动全屏。
+static BOOL gAutoFullscreenPending = YES;
+static BOOL gWasMultitaskingForAutoFullscreen = NO;
 
 // 多任务界面形态：优先读取共享配置 switcherForm（可在插件设置面板内随时切换），
 // 未配置时回退宿主 GnoixMultitask_SwitcherForm；缺省为 "sidebar"。
@@ -233,12 +239,15 @@ static void LCSaveSharedConfigDict(NSDictionary *updates) {
     [[NSNotificationCenter defaultCenter] postNotificationName:LCSwitcherConfigDidChangeNotification object:nil];
 }
 
-static BOOL LCSharedPreferMultitaskFullscreen(void) {
+__attribute__((unused)) static BOOL LCSharedPreferMultitaskFullscreen(void) {
     NSNumber *n = LCLoadSharedConfig()[@"preferMultitaskFullscreen"];
     if ([n isKindOfClass:[NSNumber class]]) {
         return n.boolValue;
     }
-    return NO;
+    // 自动全屏为默认行为：从未手动切换过时，默认偏好全屏。
+    // 手动退出会保存 NO，本次会话内不再强制；下次进入多任务时
+    // 由 LCApplyAutoFullscreenIfNeeded 重新自动进入全屏。
+    return YES;
 }
 
 static NSString *LCSharedSwitcherForm(void) {
@@ -3541,6 +3550,10 @@ static const CGFloat LCTaskCardHeaderHeight = 38.0;
 - (void)setDrawerOpen:(BOOL)open animated:(BOOL)animated;
 - (void)resetInactivityTimer;
 - (void)updateLayoutForCanvasSize:(CGSize)size;
+- (void)refreshAppList;
+- (NSArray<UIViewController *> *)allActiveDecoratedSceneVCs;
+- (BOOL)isActiveMultitaskTrueFullscreen;
+- (BOOL)toggleActiveMultitaskTrueFullscreen;
 
 @end
 
@@ -6101,6 +6114,44 @@ static void hook_Window_didAddSubview(UIWindow *self, SEL _cmd, UIView *subview)
     }
 }
 
+// 进入多任务应用时自动进入完全全屏（无顶栏）。
+// 只在“进入”这一刻触发一次：成功后清除 pending，同一次会话内
+// 用户手动退出全屏不会被拉回；离开多任务后重新 armed，
+// 下次进入（含切换到另一个多任务应用）再次自动全屏。
+// 若宿主 DockManager 尚未就绪导致切换失败，保留 pending，
+// 由 0.5s 同步定时器在下一 tick 自动重试。
+static void LCApplyAutoFullscreenIfNeeded(BOOL hasMultitask) {
+    if (!hasMultitask) {
+        gWasMultitaskingForAutoFullscreen = NO;
+        gAutoFullscreenPending = YES;
+        return;
+    }
+    if (!gWasMultitaskingForAutoFullscreen) {
+        gWasMultitaskingForAutoFullscreen = YES;
+        gAutoFullscreenPending = YES;
+    }
+    if (!gAutoFullscreenPending || !gIsMultitaskHostMode) return;
+
+    LCSwitcherOverlayController *controller = [LCSwitcher sharedManager].overlayController;
+    if (!controller) return;
+
+    if ([controller isActiveMultitaskTrueFullscreen]) {
+        gAutoFullscreenPending = NO;
+        LCSaveSharedConfigDict(@{@"preferMultitaskFullscreen": @YES});
+        [controller.drawerView setTrueFullscreenActive:YES];
+        return;
+    }
+
+    BOOL active = [controller toggleActiveMultitaskTrueFullscreen];
+    if (active) {
+        gAutoFullscreenPending = NO;
+        LCSaveSharedConfigDict(@{@"preferMultitaskFullscreen": @YES});
+        [controller.drawerView setTrueFullscreenActive:YES];
+        NSLog(@"[LCSwitcher] ✅ 进入多任务应用，已自动全屏");
+    }
+    // active == NO 时保留 pending，等待宿主就绪后由同步定时器重试。
+}
+
 static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
     if (LCIsMultitaskExtensionProcess()) return;
     if ([LCSwitcher isContainerGuestRunning]) return;
@@ -6126,6 +6177,7 @@ static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
         id dockMgr = nil;
         BOOL hasMultitask = LCIsHostCurrentlyMultitasking(&dockMgr);
         LCActivateMultitaskHostSwitcherIfNeeded(hasMultitask);
+        LCApplyAutoFullscreenIfNeeded(hasMultitask);
         if (hasMultitask) {
             LCHideLCMultitaskDockWindow(dockMgr);
             LCSwitcher *mgr = [LCSwitcher sharedManager];
@@ -6163,21 +6215,12 @@ static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
                     LCHideLCMultitaskDockWindow(dockMgr);
                 }
                 LCActivateMultitaskHostSwitcherIfNeeded(YES);
-                // 若用户持久化开启了全局完全全屏（preferMultitaskFullscreen），重启 LC 后自动恢复全屏状态
+                // 进入多任务应用时自动全屏；同一次会话内手动退出后
+                // 不再强制拉回，下次进入时重新自动全屏。
+                LCApplyAutoFullscreenIfNeeded(YES);
                 BOOL collapsed = NO;
                 @try { collapsed = [[dockMgr valueForKey:@"isCollapsed"] boolValue]; } @catch (__unused NSException *e) {}
-                BOOL preferFullscreen = LCSharedPreferMultitaskFullscreen();
-                if (dockMgr && preferFullscreen && !collapsed) {
-                    SEL toggleSel = NSSelectorFromString(@"toggleDockCollapse");
-                    if ([dockMgr respondsToSelector:toggleSel]) {
-                        [dockMgr performSelector:toggleSel];
-                        collapsed = YES;
-                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                            LCHideLCMultitaskDockWindow(dockMgr);
-                        });
-                    }
-                }
-                if ((collapsed || preferFullscreen) && deepSync) {
+                if (collapsed && deepSync) {
                     LCSwitcher *mgr = [LCSwitcher sharedManager];
                     for (UIViewController *dvc in [mgr.overlayController allActiveDecoratedSceneVCs]) {
                         @try {
@@ -6188,8 +6231,12 @@ static void LCInstallMultitaskSidebarReplacementHooksIfNeeded(void) {
                         } @catch (__unused NSException *e) {}
                     }
                 }
-            } else if (gIsMultitaskHostMode) {
-                LCActivateMultitaskHostSwitcherIfNeeded(NO);
+            } else {
+                // 离开多任务后重新 armed，下次进入时再次自动全屏。
+                LCApplyAutoFullscreenIfNeeded(NO);
+                if (gIsMultitaskHostMode) {
+                    LCActivateMultitaskHostSwitcherIfNeeded(NO);
+                }
             }
         }];
     });
